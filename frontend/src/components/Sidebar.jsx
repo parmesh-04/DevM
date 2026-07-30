@@ -6,7 +6,7 @@ import {
 } from 'lucide-react'
 import useStore from '../store/useStore'
 import FileTree from './FileTree'
-import SettingsButton from './SettingsPanel'
+import SettingsButton, { SettingsPanel } from './SettingsPanel'
 
 function Sidebar() {
   const {
@@ -18,6 +18,8 @@ function Sidebar() {
 
   // Tab state: 'repos' | 'files'
   const [activeTab, setActiveTab] = useState('repos')
+  // Settings panel open state
+  const [settingsOpen, setSettingsOpen] = useState(false)
 
   useEffect(() => {
     fetchRepos()
@@ -197,6 +199,10 @@ function Sidebar() {
 
         {/* Bottom actions — relative so SettingsPanel can anchor absolutely inside sidebar */}
         <div className="flex-shrink-0 border-t border-white/[0.06] relative">
+          {/* Settings panel — rendered here so it is clipped by the sidebar's own `relative` ancestor */}
+          {settingsOpen && (
+            <SettingsPanel onClose={() => setSettingsOpen(false)} />
+          )}
           <div className="flex items-center justify-between px-4 py-3">
             <a
               href="https://github.com"
@@ -208,7 +214,7 @@ function Sidebar() {
               <Github className="w-4 h-4" />
             </a>
             {/* Settings — panel pops up above this bar, full sidebar width */}
-            <SettingsButton />
+            <SettingsButton open={settingsOpen} onToggle={() => setSettingsOpen((v) => !v)} />
           </div>
         </div>
       </aside>

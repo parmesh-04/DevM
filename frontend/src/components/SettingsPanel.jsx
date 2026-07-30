@@ -72,7 +72,7 @@ export function SettingsPanel({ onClose }) {
     */
     <div
       ref={panelRef}
-      className="absolute bottom-[52px] left-0 right-0 z-50 px-3 pb-1"
+      className="absolute bottom-full left-0 right-0 z-50 px-3 pb-1"
       style={{ animation: 'slideUpPanel 0.2s cubic-bezier(0.16,1,0.3,1) both' }}
     >
       <div
