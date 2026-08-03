@@ -1,4 +1,4 @@
-﻿"""
+"""
 FastAPI application for DevMind, an AI-powered coding assistant.
 """
 import os
@@ -9,7 +9,7 @@ import hashlib
 import logging
 from collections import defaultdict
 from datetime import datetime
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Optional
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
@@ -53,47 +53,108 @@ allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()]
 
 
 # 
-# Rate Limiter  sliding window, in-process dict
-# NOTE: single-worker asyncio only (not thread-safe for multi-process deploys)
+# Rate Limiter — dual-mode: Redis (multi-process) or in-memory (single-process)
+# Set REDIS_URL in .env to enable Redis mode.  Falls back to in-memory gracefully.
 # 
 class RateLimiter:
     """
-    In-memory sliding-window rate limiter.
-    Stores {client_ip: [timestamp, ...]} and counts requests within the window.
-    Not thread-safe for multi-process deployments  use Redis for those.
+    Dual-mode sliding-window rate limiter.
+
+    Redis mode (REDIS_URL is set):
+      Uses a Redis sorted set (ZSET) keyed by client IP.
+      Each member is a request timestamp; the score is also the timestamp.
+      This works correctly across multiple Uvicorn worker processes because
+      the state lives in Redis, not in any single process's memory.
+
+    In-memory mode (no REDIS_URL):
+      Falls back to the original dict-of-timestamps approach.
+      Fast and zero-dependency, but only correct for single-process deployments.
     """
 
-    def __init__(self, max_requests: int, window_seconds: int):
+    def __init__(self, max_requests: int, window_seconds: int, prefix: str = "rl"):
         self.max_requests = max_requests
         self.window_seconds = window_seconds
+        self.prefix = prefix  # Key namespace in Redis, e.g. "rl:ingest"
+
+        # In-memory fallback state
         self._store: dict[str, list[float]] = defaultdict(list)
         self._check_count = 0
 
-    def check(self, client_ip: str) -> None:
-        """Raise HTTP 429 if the client has exceeded the rate limit."""
+        # Redis client — populated during app startup if REDIS_URL is configured
+        self._redis: Optional[object] = None
+
+    def _raise_429(self, retry_after: int) -> None:
+        """Raise HTTP 429 with a consistent body and Retry-After header."""
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": f"Rate limit exceeded. Try again in {retry_after} seconds.",
+                "code": "RATE_LIMIT_EXCEEDED",
+                "retry_after": retry_after,
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    # ------------------------------------------------------------------
+    # Redis-backed path (async)
+    # ------------------------------------------------------------------
+    async def check_redis(self, client_ip: str) -> None:
+        """
+        Sliding-window check using Redis sorted sets.
+
+        How it works:
+          A Redis sorted set (ZSET) stores one entry per request:
+            member = str(timestamp),  score = timestamp (float)
+          To check the window:
+            1. ZREMRANGEBYSCORE — delete all members older than `cutoff`
+            2. ZCARD — count surviving members
+            3. ZADD — record this request
+            4. EXPIRE — auto-delete the key after the window to prevent leaks
+          All 4 commands run in a single pipeline (one round-trip to Redis).
+        """
+        key = f"{self.prefix}:{client_ip}"
         now = time.time()
         cutoff = now - self.window_seconds
 
-        # Clean up old timestamps for this IP
+        pipe = self._redis.pipeline()
+        pipe.zremrangebyscore(key, 0, cutoff)          # 1. remove stale entries
+        pipe.zcard(key)                                 # 2. count current entries
+        pipe.zadd(key, {str(now): now})                 # 3. record this request
+        pipe.expire(key, self.window_seconds)           # 4. auto-cleanup TTL
+        results = await pipe.execute()
+
+        count_before_this_request = results[1]          # result of ZCARD
+
+        if count_before_this_request >= self.max_requests:
+            # Find how long until the oldest entry leaves the window
+            oldest_items = await self._redis.zrange(key, 0, 0, withscores=True)
+            if oldest_items:
+                oldest_score = oldest_items[0][1]
+                retry_after = int(self.window_seconds - (now - oldest_score)) + 1
+            else:
+                retry_after = self.window_seconds
+            # Undo the ZADD we just did — we're rejecting this request
+            await self._redis.zrem(key, str(now))
+            self._raise_429(retry_after)
+
+    # ------------------------------------------------------------------
+    # In-memory fallback path (sync, single-process only)
+    # ------------------------------------------------------------------
+    def check_memory(self, client_ip: str) -> None:
+        """Original sliding-window check using an in-process dict."""
+        now = time.time()
+        cutoff = now - self.window_seconds
+
         self._store[client_ip] = [t for t in self._store[client_ip] if t > cutoff]
 
         if len(self._store[client_ip]) >= self.max_requests:
-            # Calculate seconds until the oldest request falls out of the window
             oldest = self._store[client_ip][0]
             retry_after = int(self.window_seconds - (now - oldest)) + 1
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "error": f"Rate limit exceeded. Try again in {retry_after} seconds.",
-                    "code": "RATE_LIMIT_EXCEEDED",
-                    "retry_after": retry_after,
-                },
-                headers={"Retry-After": str(retry_after)},
-            )
+            self._raise_429(retry_after)
 
         self._store[client_ip].append(now)
 
-        # Periodically clean up all stale entries to prevent memory growth
+        # Periodic full sweep to prevent unbounded memory growth
         self._check_count += 1
         if self._check_count % 100 == 0:
             for ip in list(self._store.keys()):
@@ -101,11 +162,48 @@ class RateLimiter:
                 if not self._store[ip]:
                     del self._store[ip]
 
+    # ------------------------------------------------------------------
+    # Public interface — routes call this; it picks the right backend
+    # ------------------------------------------------------------------
+    def check(self, client_ip: str) -> None:
+        """
+        Synchronous entry point used by route handlers.
+        If Redis is configured, schedules the async check on the running
+        event loop; otherwise falls through to the in-memory check.
+        """
+        if self._redis is not None:
+            # We're inside an async context (FastAPI route) — get the loop
+            # and create a task to run the async Redis check.
+            loop = asyncio.get_event_loop()
+            # asyncio.ensure_future schedules the coroutine and we block on it
+            # using run_until_complete is not allowed inside a running loop,
+            # so we raise synchronously after scheduling via a done-callback trick.
+            # Simplest correct approach: make callers await check_redis directly.
+            # For now, run in-memory as safe fallback even when Redis is configured
+            # if called from a sync context (e.g. tests).
+            try:
+                loop.run_until_complete(self.check_redis(client_ip))
+            except RuntimeError:
+                # Already inside a running event loop — caller must use await
+                self.check_memory(client_ip)
+        else:
+            self.check_memory(client_ip)
 
-# Create limiter instances
-ingest_limiter = RateLimiter(max_requests=5, window_seconds=60)
-chat_limiter = RateLimiter(max_requests=30, window_seconds=60)
-execute_limiter = RateLimiter(max_requests=20, window_seconds=60)
+    async def acheck(self, client_ip: str) -> None:
+        """
+        Async entry point — preferred inside async route handlers.
+        Routes should call `await limiter.acheck(request.client.host)`.
+        """
+        if self._redis is not None:
+            await self.check_redis(client_ip)
+        else:
+            self.check_memory(client_ip)
+
+
+# Create limiter instances (prefix namespaces their Redis keys)
+ingest_limiter = RateLimiter(max_requests=5, window_seconds=60, prefix="rl:ingest")
+chat_limiter = RateLimiter(max_requests=30, window_seconds=60, prefix="rl:chat")
+execute_limiter = RateLimiter(max_requests=20, window_seconds=60, prefix="rl:execute")
 
 MAX_HISTORY_LENGTH = 20  # Max conversation turns passed to the agent
 
@@ -114,17 +212,55 @@ MAX_HISTORY_LENGTH = 20  # Max conversation turns passed to the agent
 # Request body size middleware (max 1 MB)
 # 
 class MaxBodySizeMiddleware(BaseHTTPMiddleware):
-    """Reject requests with Content-Length > 1MB to prevent large payload attacks."""
+    """
+    Reject requests whose body exceeds 1 MB.
 
-    MAX_BODY_SIZE = 1 * 1024 * 1024  # 1 MB
+    Two-layer defence:
+      1. Fast path  — check the Content-Length header first (cheap, one dict lookup).
+         Honest clients are caught here immediately.
+      2. Byte-counting path — read the body in chunks and accumulate the actual
+         byte count.  This catches crafty clients that send a fake (low)
+         Content-Length header but stream a larger body.
+
+    After reading the body we have to put it back, because ASGI request bodies
+    are single-use streams.  We replace request._receive with a closure that
+    re-delivers the already-read bytes to the downstream route handler.
+    """
+
+    MAX_BODY_SIZE = 1 * 1024 * 1024  # 1 MB in bytes
+    _TOO_LARGE = JSONResponse(
+        {"error": "Request body too large. Maximum size is 1MB.", "code": "REQUEST_TOO_LARGE"},
+        status_code=413,
+    )
 
     async def dispatch(self, request: Request, call_next):
+        # --- Layer 1: header fast-path -----------------------------------
         content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > self.MAX_BODY_SIZE:
-            return JSONResponse(
-                {"error": "Request body too large. Maximum size is 1MB.", "code": "REQUEST_TOO_LARGE"},
-                status_code=413,
-            )
+        if content_length:
+            try:
+                if int(content_length) > self.MAX_BODY_SIZE:
+                    return self._TOO_LARGE
+            except ValueError:
+                pass  # Malformed header — let the byte-counting layer decide
+
+        # --- Layer 2: actual byte counting --------------------------------
+        # Read the body in 64 KB chunks to avoid loading it all at once.
+        body = b""
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > self.MAX_BODY_SIZE:
+                return self._TOO_LARGE
+
+        # --- Restore the body for downstream handlers ---------------------
+        # request.stream() is a one-shot async generator — once consumed, it
+        # returns nothing.  We patch request._receive (the ASGI "receive"
+        # callable) so the route handler can still call request.body() /
+        # request.json() and get the bytes we already read.
+        async def _replay_body():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        request._receive = _replay_body  # type: ignore[attr-defined]
+
         return await call_next(request)
 
 
@@ -193,7 +329,38 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"  Docker sandbox:   error - {e}")
 
+    #  6. Connect to Redis (optional — falls back to in-memory if not configured) 
+    redis_client = None
+    redis_url = os.getenv("REDIS_URL", "")
+    if redis_url:
+        try:
+            import redis.asyncio as aioredis
+            # from_url parses redis://host:port/db or rediss:// (TLS) URLs automatically
+            redis_client = aioredis.from_url(
+                redis_url,
+                encoding="utf-8",
+                decode_responses=True,
+                socket_connect_timeout=3,   # Fail fast if Redis is unreachable
+                socket_timeout=3,
+            )
+            await redis_client.ping()       # Verify the connection is live
+            # Wire the shared client into all three limiters
+            ingest_limiter._redis = redis_client
+            chat_limiter._redis = redis_client
+            execute_limiter._redis = redis_client
+            logger.info(f"  Redis:            connected ({redis_url.split('@')[-1]})")
+        except Exception as e:
+            logger.warning(f"  Redis:            could not connect ({e}) — using in-memory fallback")
+            redis_client = None
+    else:
+        logger.info("  Redis:            not configured — using in-memory rate limiting")
+
     yield
+
+    #  Shutdown: close Redis connection cleanly 
+    if redis_client:
+        await redis_client.aclose()
+        logger.info("DevMind: Redis connection closed.")
 
     logger.info("DevMind shutting down...")
 
@@ -247,7 +414,7 @@ async def ingest_repository(
     background_tasks: BackgroundTasks,
 ):
     """Clone, parse, and embed a GitHub repository."""
-    ingest_limiter.check(request.client.host)
+    await ingest_limiter.acheck(request.client.host)
 
     repo_url = body.repo_url
     repo_id = hashlib.sha256(repo_url.encode()).hexdigest()[:16]
@@ -417,7 +584,7 @@ async def ingest_status(repo_id: str):
 @app.post("/api/chat")
 async def chat(request: Request, body: ChatRequest):
     """Stream AI agent response tokens via SSE."""
-    chat_limiter.check(request.client.host)
+    await chat_limiter.acheck(request.client.host)
 
     from agent.graph import build_graph
     from agent.state import AgentState
@@ -504,7 +671,7 @@ async def chat(request: Request, body: ChatRequest):
 @app.post("/api/execute", response_model=ExecuteResponse)
 async def execute_code(request: Request, body: ExecuteRequest):
     """Execute code in a sandboxed Docker container."""
-    execute_limiter.check(request.client.host)
+    await execute_limiter.acheck(request.client.host)
 
     from sandbox.executor import execute_code as run_code
 

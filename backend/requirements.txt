@@ -33,3 +33,6 @@ docker==7.1.0
 pydantic==2.10.4
 httpx==0.28.1
 aiofiles==24.1.0
+
+# Redis (rate limiting - optional, falls back to in-memory if not configured)
+redis[asyncio]==5.2.1
